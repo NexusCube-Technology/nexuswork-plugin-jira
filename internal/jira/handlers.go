@@ -168,6 +168,12 @@ func HandlePanel(ctx context.Context, req sdk.PanelRequest) (*sdk.PanelCard, err
 					"issueType":  "Story",
 				},
 			},
+			{
+				ActionKey:   ActionTriggerSyncNow,
+				Label:       "立即同步一次",
+				Description: "按当前映射规则立即拉取 Jira 项目/迭代/工单同步至看板",
+				Tone:        "default",
+			},
 		}
 		return card, nil
 	}
@@ -410,6 +416,18 @@ func HandleAction(ctx context.Context, req sdk.ActionRequest) (*sdk.ActionResult
 					Status:       tr.To.Name,
 				},
 			},
+		}, nil
+
+	case ActionTriggerSyncNow:
+		plan, err := BuildIncrementalSyncPlan(ctx, client, req.Config)
+		if err != nil {
+			return nil, err
+		}
+		return &sdk.ActionResult{
+			OK: true,
+			Message: fmt.Sprintf("已拉取 Jira 同步载荷 %d 条（项目 %d、迭代 %d、版本 %d、工单 %d，忽略 %d 条）",
+				len(plan.Upserts), plan.ProjectCount, plan.SprintCount, plan.VersionCount, plan.IssueCount, plan.IgnoredCount),
+			EntityUpserts: plan.Upserts,
 		}, nil
 
 	case ActionDryRunSync:

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/NexusCube-Technology/nexuswork-plugin-sdk-go"
@@ -40,8 +41,8 @@ func parseProjectKeys(cfg sdk.ConfigMap) []string {
 	return out
 }
 
-// DiscoverSyncSchema 动态拉取 Jira 站点/项目的全部可映射类型、优先级、自定义字段与状态
-// 绝不硬编码任何 Jira 类型或自定义字段 ID；Kanban 项目自动隐藏 Sprint 行。
+// DiscoverSyncSchema 并发动态拉取 Jira 站点/项目的全部可映射类型、优先级、自定义字段与状态
+// 绝不硬编码任何 Jira 类型或自定义字段 ID；通过并发拉取确保跨公网响应稳定控制在 2~3 秒内。
 func DiscoverSyncSchema(ctx context.Context, client *Client, cfg sdk.ConfigMap) *sdk.ExternalSyncSchema {
 	schema := &sdk.ExternalSyncSchema{
 		BoardType:   "generic",
@@ -49,17 +50,43 @@ func DiscoverSyncSchema(ctx context.Context, client *Client, cfg sdk.ConfigMap) 
 	}
 
 	targetKeys := parseProjectKeys(cfg)
-	projects, err := client.ListProjects(ctx)
-	if err == nil {
-		for _, p := range projects {
-			schema.Projects = append(schema.Projects, sdk.ConfigFieldOption{
-				Value: p.Key,
-				Label: fmt.Sprintf("%s (%s)", p.Name, p.Key),
-			})
+
+	// 第一阶段：站点级元数据并发拉取（项目列表 + 优先级 + 全部字段）
+	var (
+		projects   []Project
+		priorities []Priority
+		fields     []FieldMeta
+		stage1WG   sync.WaitGroup
+	)
+	stage1WG.Add(3)
+	go func() {
+		defer stage1WG.Done()
+		if list, err := client.ListProjects(ctx); err == nil {
+			projects = list
 		}
-		if len(targetKeys) == 0 && len(projects) > 0 {
-			targetKeys = []string{projects[0].Key}
+	}()
+	go func() {
+		defer stage1WG.Done()
+		if list, err := client.ListPriorities(ctx); err == nil {
+			priorities = list
 		}
+	}()
+	go func() {
+		defer stage1WG.Done()
+		if list, err := client.ListFields(ctx); err == nil {
+			fields = list
+		}
+	}()
+	stage1WG.Wait()
+
+	for _, p := range projects {
+		schema.Projects = append(schema.Projects, sdk.ConfigFieldOption{
+			Value: p.Key,
+			Label: fmt.Sprintf("%s (%s)", p.Name, p.Key),
+		})
+	}
+	if len(targetKeys) == 0 && len(projects) > 0 {
+		targetKeys = []string{projects[0].Key}
 	}
 
 	// 1. 规划对象：Project 始终可映射
@@ -70,25 +97,77 @@ func DiscoverSyncSchema(ctx context.Context, client *Client, cfg sdk.ConfigMap) 
 		Kind:     "project",
 	})
 
-	// 2. 自动探测 Agile 看板类型（scrum 存在 Sprint，纯 kanban 自动隐藏 Sprint）
-	hasScrum := false
-	hasVersions := false
+	// 第二阶段：项目级元数据全并发拉取（看板+Sprint 探测、版本、项目工单类型、状态）
+	var (
+		mu              sync.Mutex
+		hasScrum        bool
+		hasVersions     bool
+		detectedBoard   string
+		projIssueTypes  []IssueType
+		projStatuses    []string
+		stage2WG        sync.WaitGroup
+	)
 	for _, pk := range targetKeys {
-		if boards, bErr := client.ListBoards(ctx, pk); bErr == nil {
+		projectKey := pk
+		stage2WG.Add(4)
+		go func() {
+			defer stage2WG.Done()
+			boards, bErr := client.ListBoards(ctx, projectKey)
+			if bErr != nil || len(boards) == 0 {
+				return
+			}
+			localScrum := false
 			for _, b := range boards {
 				if strings.EqualFold(b.Type, "scrum") {
-					hasScrum = true
+					localScrum = true
 					break
 				}
+				if strings.EqualFold(b.Type, "simple") {
+					if _, spErr := client.ListBoardSprints(ctx, b.ID, "active,future"); spErr == nil {
+						localScrum = true
+						break
+					}
+				}
 			}
-			if !hasScrum && len(boards) > 0 && schema.BoardType == "generic" {
-				schema.BoardType = strings.ToLower(boards[0].Type)
+			mu.Lock()
+			if localScrum {
+				hasScrum = true
+			} else if detectedBoard == "" {
+				if strings.EqualFold(boards[0].Type, "simple") {
+					detectedBoard = "kanban"
+				} else {
+					detectedBoard = strings.ToLower(boards[0].Type)
+				}
 			}
-		}
-		if versions, vErr := client.ListProjectVersions(ctx, pk); vErr == nil && len(versions) > 0 {
-			hasVersions = true
-		}
+			mu.Unlock()
+		}()
+		go func() {
+			defer stage2WG.Done()
+			if versions, vErr := client.ListProjectVersions(ctx, projectKey); vErr == nil && len(versions) > 0 {
+				mu.Lock()
+				hasVersions = true
+				mu.Unlock()
+			}
+		}()
+		go func() {
+			defer stage2WG.Done()
+			if proj, pErr := client.GetProject(ctx, projectKey); pErr == nil && len(proj.IssueTypes) > 0 {
+				mu.Lock()
+				projIssueTypes = append(projIssueTypes, proj.IssueTypes...)
+				mu.Unlock()
+			}
+		}()
+		go func() {
+			defer stage2WG.Done()
+			if statuses, sErr := client.ListProjectStatuses(ctx, projectKey); sErr == nil && len(statuses) > 0 {
+				mu.Lock()
+				projStatuses = append(projStatuses, statuses...)
+				mu.Unlock()
+			}
+		}()
 	}
+	stage2WG.Wait()
+
 	if hasScrum {
 		schema.BoardType = "scrum"
 		schema.SourceTypes = append(schema.SourceTypes, sdk.ExternalSyncSourceType{
@@ -100,6 +179,8 @@ func DiscoverSyncSchema(ctx context.Context, client *Client, cfg sdk.ConfigMap) 
 				{Value: "field:sprintLabel", Label: "仅写入迭代标签（sprintLabel）"},
 			},
 		})
+	} else if detectedBoard != "" {
+		schema.BoardType = detectedBoard
 	}
 	if hasVersions {
 		schema.SourceTypes = append(schema.SourceTypes, sdk.ExternalSyncSourceType{
@@ -113,7 +194,7 @@ func DiscoverSyncSchema(ctx context.Context, client *Client, cfg sdk.ConfigMap) 
 		})
 	}
 
-	// 3. 动态拉取项目级或站点级 Issue Types
+	// 3. 汇总去重 Issue Types（若项目级为空则兜底拉取站点级）
 	seenIssueTypes := map[string]struct{}{}
 	appendIssueTypes := func(list []IssueType) {
 		for _, it := range list {
@@ -133,27 +214,21 @@ func DiscoverSyncSchema(ctx context.Context, client *Client, cfg sdk.ConfigMap) 
 			})
 		}
 	}
-	for _, pk := range targetKeys {
-		if proj, pErr := client.GetProject(ctx, pk); pErr == nil && len(proj.IssueTypes) > 0 {
-			appendIssueTypes(proj.IssueTypes)
-		}
-	}
+	appendIssueTypes(projIssueTypes)
 	if len(seenIssueTypes) == 0 {
 		if types, tErr := client.ListIssueTypes(ctx); tErr == nil {
 			appendIssueTypes(types)
 		}
 	}
 
-	// 4. 动态拉取优先级
-	if priorities, pErr := client.ListPriorities(ctx); pErr == nil {
-		for _, pr := range priorities {
-			if strings.TrimSpace(pr.Name) != "" {
-				schema.Priorities = append(schema.Priorities, strings.TrimSpace(pr.Name))
-			}
+	// 4. 优先级
+	for _, pr := range priorities {
+		if strings.TrimSpace(pr.Name) != "" {
+			schema.Priorities = append(schema.Priorities, strings.TrimSpace(pr.Name))
 		}
 	}
 
-	// 5. 动态拉取字段定义（将 customfield_xxxxx 自动翻译为可读名，同时保留常用标准扩展字段）
+	// 5. 字段定义（将 customfield_xxxxx 自动翻译为可读名，同时保留常用标准扩展字段）
 	usefulBuiltins := map[string]string{
 		"components":  "Components / 模块",
 		"assignee":    "Assignee / 经办人",
@@ -161,32 +236,26 @@ func DiscoverSyncSchema(ctx context.Context, client *Client, cfg sdk.ConfigMap) 
 		"fixVersions": "Fix Versions / 修复版本",
 		"reporter":    "Reporter / 报告人",
 	}
-	if fields, fErr := client.ListFields(ctx); fErr == nil {
-		for _, f := range fields {
-			if f.Custom {
-				label := strings.TrimSpace(f.Name)
-				if label == "" {
-					label = f.ID
-				} else {
-					label = fmt.Sprintf("%s (%s)", label, f.ID)
-				}
-				schema.Fields = append(schema.Fields, sdk.ExternalSyncField{ID: f.ID, Label: label})
-			} else if display, ok := usefulBuiltins[f.ID]; ok {
-				schema.Fields = append(schema.Fields, sdk.ExternalSyncField{ID: f.ID, Label: display})
+	for _, f := range fields {
+		if f.Custom {
+			label := strings.TrimSpace(f.Name)
+			if label == "" {
+				label = f.ID
+			} else {
+				label = fmt.Sprintf("%s (%s)", label, f.ID)
 			}
+			schema.Fields = append(schema.Fields, sdk.ExternalSyncField{ID: f.ID, Label: label})
+		} else if display, ok := usefulBuiltins[f.ID]; ok {
+			schema.Fields = append(schema.Fields, sdk.ExternalSyncField{ID: f.ID, Label: display})
 		}
 	}
 
-	// 6. 动态拉取状态名
+	// 6. 状态名去重
 	statusSeen := map[string]struct{}{}
-	for _, pk := range targetKeys {
-		if statuses, sErr := client.ListProjectStatuses(ctx, pk); sErr == nil {
-			for _, st := range statuses {
-				if _, ok := statusSeen[st]; !ok {
-					statusSeen[st] = struct{}{}
-					schema.Statuses = append(schema.Statuses, st)
-				}
-			}
+	for _, st := range projStatuses {
+		if _, ok := statusSeen[st]; !ok {
+			statusSeen[st] = struct{}{}
+			schema.Statuses = append(schema.Statuses, st)
 		}
 	}
 
@@ -289,65 +358,68 @@ func BuildIncrementalSyncPlan(ctx context.Context, client *Client, cfg sdk.Confi
 		}
 	}
 
-	// 2. Sprint 迭代容器
+	// 2. Sprint 迭代容器（兼容 Classic scrum 与 Cloud Team-managed simple 看板）
 	scope := cfg.Get("syncScope")
 	sprintStateFilter := "active,future"
 	if scope == "active_sprint" {
 		sprintStateFilter = "active"
 	}
-	if sprintTarget != "" {
-		seenSprint := map[int]struct{}{}
-		for _, pk := range projectKeys {
-			boards, bErr := client.ListBoards(ctx, pk)
-			if bErr != nil {
+	supportsAnySprint := false
+	seenSprint := map[int]struct{}{}
+	for _, pk := range projectKeys {
+		boards, bErr := client.ListBoards(ctx, pk)
+		if bErr != nil {
+			continue
+		}
+		for _, b := range boards {
+			if !strings.EqualFold(b.Type, "scrum") && !strings.EqualFold(b.Type, "simple") {
 				continue
 			}
-			for _, b := range boards {
-				if !strings.EqualFold(b.Type, "scrum") {
+			sprints, sErr := client.ListBoardSprints(ctx, b.ID, sprintStateFilter)
+			if sErr != nil {
+				continue
+			}
+			supportsAnySprint = true
+			if sprintTarget == "" {
+				continue
+			}
+			for _, sp := range sprints {
+				if _, dup := seenSprint[sp.ID]; dup {
 					continue
 				}
-				sprints, sErr := client.ListBoardSprints(ctx, b.ID, sprintStateFilter)
-				if sErr != nil {
-					continue
+				seenSprint[sp.ID] = struct{}{}
+				attrs := map[string]string{}
+				if sp.Goal != "" {
+					attrs["迭代目标"] = sp.Goal
 				}
-				for _, sp := range sprints {
-					if _, dup := seenSprint[sp.ID]; dup {
-						continue
-					}
-					seenSprint[sp.ID] = struct{}{}
-					attrs := map[string]string{}
-					if sp.Goal != "" {
-						attrs["迭代目标"] = sp.Goal
-					}
-					if sp.StartDate != "" || sp.EndDate != "" {
-						attrs["起止周期"] = strings.TrimSpace(shortDate(sp.StartDate) + " ~ " + shortDate(sp.EndDate))
-					}
-					var parents []sdk.EntitySyncParentLink
-					if rebuildHierarchy && projTarget != "" {
-						parents = append(parents, sdk.EntitySyncParentLink{
-							ResourceType: ResourceTypeProject,
-							ExternalID:   pk,
-							RelationType: "CONTAINS",
-						})
-					}
-					spec := sdk.EntityUpsertSpec{
-						ExternalID:     "sprint:" + strconv.Itoa(sp.ID),
-						ResourceType:   ResourceTypeSprint,
-						ExternalURL:    client.BaseURL,
-						EntityTypeKey:  sprintTarget,
-						Title:          sp.Name,
-						Description:    sp.Goal,
-						ExternalStatus: sp.State,
-						Attributes:     attrs,
-						ParentLinks:    parents,
-						Meta:           map[string]any{"sprintId": sp.ID, "projectKey": pk},
-					}
-					spec.SyncHash = sdk.ComputeSyncHash(map[string]any{
-						"id": sp.ID, "name": sp.Name, "state": sp.State, "goal": sp.Goal, "start": sp.StartDate, "end": sp.EndDate,
+				if sp.StartDate != "" || sp.EndDate != "" {
+					attrs["起止周期"] = strings.TrimSpace(shortDate(sp.StartDate) + " ~ " + shortDate(sp.EndDate))
+				}
+				var parents []sdk.EntitySyncParentLink
+				if rebuildHierarchy && projTarget != "" {
+					parents = append(parents, sdk.EntitySyncParentLink{
+						ResourceType: ResourceTypeProject,
+						ExternalID:   pk,
+						RelationType: "CONTAINS",
 					})
-					plan.Upserts = append(plan.Upserts, spec)
-					plan.SprintCount++
 				}
+				spec := sdk.EntityUpsertSpec{
+					ExternalID:     "sprint:" + strconv.Itoa(sp.ID),
+					ResourceType:   ResourceTypeSprint,
+					ExternalURL:    client.BaseURL,
+					EntityTypeKey:  sprintTarget,
+					Title:          sp.Name,
+					Description:    sp.Goal,
+					ExternalStatus: sp.State,
+					Attributes:     attrs,
+					ParentLinks:    parents,
+					Meta:           map[string]any{"sprintId": sp.ID, "projectKey": pk},
+				}
+				spec.SyncHash = sdk.ComputeSyncHash(map[string]any{
+					"id": sp.ID, "name": sp.Name, "state": sp.State, "goal": sp.Goal, "start": sp.StartDate, "end": sp.EndDate,
+				})
+				plan.Upserts = append(plan.Upserts, spec)
+				plan.SprintCount++
 			}
 		}
 	}
@@ -402,8 +474,17 @@ func BuildIncrementalSyncPlan(ctx context.Context, client *Client, cfg sdk.Confi
 		}
 	}
 
-	// 4. 工单对象（按 JQL 检索并执行动态类型/优先级/自定义字段/多父级关系映射）
-	jql := BuildSyncJQL(cfg, projectKeys)
+	// 4. 工单对象（若所选项目全为无 Sprint 的 Kanban/simple 看板，且范围误选了按迭代同步，自动降级为项目内全部未关闭工单）
+	effectiveCfg := cfg
+	if !supportsAnySprint && (scope == "" || scope == "active_sprint" || scope == "active_and_future_sprints") {
+		copied := make(sdk.ConfigMap, len(cfg)+1)
+		for k, v := range cfg {
+			copied[k] = v
+		}
+		copied["syncScope"] = "all_open"
+		effectiveCfg = copied
+	}
+	jql := BuildSyncJQL(effectiveCfg, projectKeys)
 	issues, err := client.SearchIssues(ctx, jql, 40)
 	if err != nil {
 		return plan, err

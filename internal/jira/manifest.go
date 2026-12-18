@@ -4,7 +4,7 @@ import sdk "github.com/NexusCube-Technology/nexuswork-plugin-sdk-go"
 
 const (
 	PluginKey     = "jira_sync"
-	PluginVersion = "1.0.0"
+	PluginVersion = "1.0.1"
 
 	ResourceTypeIssue   = "jira_issue"
 	ResourceTypeProject = "jira_project"
@@ -17,6 +17,7 @@ const (
 	GuardAllLinkedIssuesDone  = "jira.all_linked_issues_done"
 
 	ActionRefreshSync    = "refresh_sync"
+	ActionTriggerSyncNow = "trigger_sync_now"
 	ActionAddComment     = "add_comment"
 	ActionTransition     = "transition_issue"
 	ActionCreateIssue    = "create_issue"
@@ -229,6 +230,11 @@ func Manifest() sdk.Manifest {
 				ActionKey:   ActionRefreshSync,
 				DisplayName: "刷新 Jira 状态",
 				Description: "立即拉取最新 Jira 工单状态、迭代与自定义字段并同步回当前实体。",
+			},
+			{
+				ActionKey:   ActionTriggerSyncNow,
+				DisplayName: "立即同步 Jira 事项",
+				Description: "无需等待定时巡检周期，立即按当前同步范围与动态映射规则拉取 Jira 实体并写入工作空间看板。",
 			},
 			{
 				ActionKey:   ActionAddComment,
