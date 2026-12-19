@@ -33,7 +33,7 @@ const (
 func Manifest() sdk.Manifest {
 	return sdk.Manifest{
 		Key:           PluginKey,
-		DisplayName:   "Jira 协同与无感同步",
+		DisplayName:   "Jira",
 		Category:      "registry",
 		CategoryLabel: "项目管理与协同",
 		Description:   "同时兼容 Jira Cloud (REST v3 + ADF) 与 Jira Server/Data Center (REST v2 + PAT)，支持双边全动态实体类型映射（含 Project / Sprint 迭代 / Fix Version / 工单）、多上级自动挂载、不死锁上线门禁、AI 上下文注入与分权 MCP 工具。",
